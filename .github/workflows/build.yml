@@ -1,0 +1,166 @@
+name: Build
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Build the newest 7.3.y again with the next package revision
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  SERIES: "7.3"
+  SOURCE_NAME: linux-zabbly-lts
+  STABLE_GIT: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Check for a new release
+    runs-on: [self-hosted, linux, x64]
+    permissions:
+      contents: write
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      kver: ${{ steps.check.outputs.kver }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - name: Find the newest stable release and create a draft
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REBUILD: ${{ inputs.rebuild && 'true' || 'false' }}
+        run: |
+          kver=$(git ls-remote --tags --refs "$STABLE_GIT" "refs/tags/v${SERIES}.*" \
+            | sed -n 's|.*refs/tags/v||p' \
+            | grep -E "^${SERIES//./\\.}\.[0-9]+$" \
+            | sort -V | tail -n1)
+          echo "Newest release: $kver"
+
+          # Release tags have the form <kver>-<revision>.
+          published=$(gh release list --exclude-drafts --limit 1000 --json tagName -q '.[].tagName' \
+            | awk -F- -v k="$kver" '$1 == k && $2 ~ /^[0-9]+$/ { print $2 }' \
+            | sort -n | tail -n1)
+          if [ -n "$published" ] && [ "$REBUILD" != true ]; then
+            echo "Release ${kver}-${published} exists. Nothing to do."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          tag="${kver}-$(( ${published:-0} + 1 ))"
+          # Remove a draft that a failed run left behind.
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release delete "$tag" --yes --cleanup-tag
+          fi
+          gh release create "$tag" --draft --target "$GITHUB_SHA" \
+            --title "Linux $kver ($tag)" \
+            --notes "Linux $kver for amd64 and arm64. Untested. Built from $GITHUB_SHA."
+
+          {
+            echo "build=true"
+            echo "kver=$kver"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.os.name }}, ${{ matrix.target }})
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 360
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - { name: ubuntu-24.04, image: "ubuntu:24.04" }
+          - { name: ubuntu-26.04, image: "ubuntu:26.04" }
+          - { name: debian-13, image: "debian:13" }
+        target: [amd64, arm64]
+    container:
+      image: ${{ matrix.os.image }}
+      # Named volumes stay on the runner host and keep downloaded sources between runs.
+      # Other workflows on the same host can mount them too.
+      volumes:
+        - linux-stable-git:/srv/linux-stable
+        - apt-archives-${{ matrix.os.name }}:/var/cache/apt/archives
+        - apt-lists-${{ matrix.os.name }}:/var/lib/apt/lists
+    env:
+      KVER: ${{ needs.check.outputs.kver }}
+      TAG: ${{ needs.check.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: bash scripts/install-deps.sh "$TARGET"
+
+      - name: Fetch the kernel source
+        run: |
+          # The shallow mirror fetches only the changes since the last release.
+          git_dir=/srv/linux-stable/git
+          (
+            flock 9
+            [ -d "$git_dir" ] || git init -q --bare "$git_dir"
+            if ! git -C "$git_dir" rev-parse -q --verify "refs/tags/v${KVER}" > /dev/null; then
+              git -C "$git_dir" fetch --depth 1 --no-tags "$STABLE_GIT" "refs/tags/v${KVER}:refs/tags/v${KVER}"
+            fi
+          ) 9> /srv/linux-stable/lock
+          mkdir /build
+          git -C "$git_dir" archive --prefix="linux-${KVER}/" "v${KVER}" | tar -x -C /build
+
+      - name: Apply patches and configuration
+        run: bash scripts/kernel.sh prepare "$TARGET" "/build/linux-${KVER}"
+
+      - name: Build packages
+        env:
+          DEBEMAIL: ${{ github.repository_owner }}@users.noreply.github.com
+          DEBFULLNAME: ${{ github.repository_owner }}
+          DPKG_DEB_COMPRESSOR_TYPE: xz
+          DPKG_DEB_COMPRESSOR_LEVEL: "9"
+        run: |
+          . /etc/os-release
+          export KDEB_PKGVERSION="${TAG}~${ID}${VERSION_ID}"
+          export KDEB_SOURCENAME="$SOURCE_NAME"
+          export KDEB_CHANGELOG_DIST="$VERSION_CODENAME"
+          bash scripts/kernel.sh build "$TARGET" "/build/linux-${KVER}"
+
+      - name: Upload packages to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          . /etc/os-release
+          cd /build
+          diff="config-${TARGET}-${ID}${VERSION_ID}.diff"
+          mv "config-${TARGET}.diff" "$diff"
+          gh release upload "$TAG" --clobber linux-image-*.deb linux-headers-*.deb "$diff"
+
+  publish:
+    name: Publish the release
+    needs: [check, build]
+    runs-on: [self-hosted, linux, x64]
+    permissions:
+      contents: write
+    steps:
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: gh release edit "$TAG" --draft=false --latest

@@ -1,0 +1,45 @@
+From cafa68b6da83814a755584d12d6d6141d6a7d895 Mon Sep 17 00:00:00 2001
+From: Andy Whitcroft <apw@canonical.com>
+Date: Fri, 27 Nov 2015 17:38:30 +0000
+Subject: [PATCH 3/7] zabbly: UBUNTU: add compat_uts_machine= kernel command
+ line override
+
+We wish to use the arm64 buildds to build armhf binaries in 32bit chroots.
+To make this work we need uname to return armv7l machine type.  To achieve
+this add a kernel command line override for the 32bit machine type.
+Add compat_uts_machine=<type> to allow the LINUX32 personality to return
+that type for uname.
+
+Signed-off-by: Andy Whitcroft <apw@canonical.com>
+---
+ kernel/sys.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/kernel/sys.c b/kernel/sys.c
+index 755bfa5ccd92..b8d62be0802d 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -1310,6 +1310,20 @@ SYSCALL_DEFINE0(setsid)
+ 
+ DECLARE_RWSEM(uts_sem);
+ 
++#ifdef COMPAT_UTS_MACHINE
++static char compat_uts_machine[__OLD_UTS_LEN+1] = COMPAT_UTS_MACHINE;
++
++static int __init parse_compat_uts_machine(char *arg)
++{
++	strscpy(compat_uts_machine, arg, sizeof(compat_uts_machine));
++	return 0;
++}
++early_param("compat_uts_machine", parse_compat_uts_machine);
++
++#undef COMPAT_UTS_MACHINE
++#define COMPAT_UTS_MACHINE compat_uts_machine
++#endif
++
+ #ifdef COMPAT_UTS_MACHINE
+ #define override_architecture(name) \
+ 	(personality(current->personality) == PER_LINUX32 && \
+-- 
+2.43.0
+

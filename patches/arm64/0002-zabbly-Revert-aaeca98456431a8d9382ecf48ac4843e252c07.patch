@@ -1,0 +1,40 @@
+From dd5785a3bb78872f0bbc63be16517d4ce79f55ad Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Sat, 19 Aug 2023 21:33:43 -0400
+Subject: [PATCH 4/7] zabbly: Revert aaeca98456431a8d9382ecf48ac4843e252c07b3
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+This change broke ZFS on aarch64.
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+---
+ arch/arm64/kernel/fpsimd.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/kernel/fpsimd.c b/arch/arm64/kernel/fpsimd.c
+index e7f1682a3059..83f5e6551ec6 100644
+--- a/arch/arm64/kernel/fpsimd.c
++++ b/arch/arm64/kernel/fpsimd.c
+@@ -1939,7 +1939,7 @@ void kernel_neon_begin(struct user_fpsimd_state *state)
+ 
+ 	put_cpu_fpsimd_context();
+ }
+-EXPORT_SYMBOL_GPL(kernel_neon_begin);
++EXPORT_SYMBOL(kernel_neon_begin);
+ 
+ /*
+  * kernel_neon_end(): give the CPU FPSIMD registers back to the current task
+@@ -1974,7 +1974,7 @@ void kernel_neon_end(struct user_fpsimd_state *state)
+ 		current->thread.kernel_fpsimd_state = NULL;
+ 	}
+ }
+-EXPORT_SYMBOL_GPL(kernel_neon_end);
++EXPORT_SYMBOL(kernel_neon_end);
+ 
+ #ifdef CONFIG_EFI
+ 
+-- 
+2.43.0
+

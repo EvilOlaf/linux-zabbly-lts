@@ -35,10 +35,20 @@ if [ "$target" = arm64 ]; then
 	packages+=(crossbuild-essential-arm64 libssl-dev:arm64)
 fi
 
+install() {
+	apt-get update &&
+		DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends "${packages[@]}"
+}
+
 mkdir -p /var/cache/apt/archives
 (
 	flock 9
-	apt-get update
-	DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends "${packages[@]}"
+	if ! install; then
+		# An interrupted job can leave a broken package list on the shared volume.
+		# apt does not download an unchanged list again, so remove all lists.
+		echo "Retry with new package lists"
+		rm -rf /var/lib/apt/lists/*
+		install
+	fi
 	apt-get autoclean
 ) 9> /var/cache/apt/archives/ci.lock
